@@ -1,0 +1,7 @@
+{
+    "ssid": "your WiFi ssid",
+    "pass": "your WiFi password",
+    "NTP": "time.nist.gov",
+    "TZ_Offset": -5
+
+}
