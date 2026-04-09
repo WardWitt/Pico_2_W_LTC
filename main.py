@@ -23,18 +23,122 @@ else:
     IO_BANK0_BASE = 0x40028000
 # ----------------------
 
+def is_dst(timestamp):
+    """Check if the given timestamp is in daylight savings time.
+    
+    Uses the config's DST settings. If not configured, defaults to US Eastern DST rules:
+    - 2nd Sunday in March at 2:00 AM to 1st Sunday in November at 2:00 AM
+    """
+    try:
+        dst_start = config.get('DST_Start', [3, 2, 6, 2])  # (month, week, weekday, hour)
+        dst_end = config.get('DST_End', [11, 1, 6, 2])      # (month, week, weekday, hour)
+    except:
+        return False
+    
+    t = utime.localtime(timestamp)
+    year, month, mday, hour, minute, second, wday, yday = t
+    
+    # Check if we're before DST starts or after DST ends
+    if month < dst_start[0] or month > dst_end[0]:
+        return month > dst_start[0] and month < dst_end[0]
+    
+    # Find the nth occurrence of weekday in the month
+    def find_dst_switch_day(year, month, week_num, target_wday):
+        """Find the date of the nth occurrence of weekday in given month.
+        
+        Args:
+            year, month: Year and month (1-12)
+            week_num: Which week (1=first, 2=second, etc; 6=last)
+            target_wday: Target weekday (0=Monday, 6=Sunday in MicroPython)
+        
+        Returns:
+            Day of month (1-31) for the target weekday in the given week
+        """
+        # Days in month (non-leap year)
+        days_in_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        
+        # Adjust for leap year
+        if month == 2 and (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)):
+            max_day = 29
+        else:
+            max_day = days_in_month[month - 1]
+        
+        # Find first occurrence of target weekday in the month
+        # Calculate what weekday day 1 is
+        days_since_epoch = 0
+        for y in range(1970, year):
+            days_since_epoch += 366 if (y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)) else 365
+        for m in range(1, month):
+            if m == 2 and (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)):
+                days_since_epoch += 29
+            else:
+                days_since_epoch += days_in_month[m - 1]
+        
+        first_wday = (days_since_epoch + 3) % 7  # Jan 1, 1970 was Thursday (wday=3)
+        
+        # Find first occurrence of target weekday
+        days_until_target = (target_wday - first_wday) % 7
+        first_occurrence = 1 + days_until_target
+        
+        # For week_num=6, find the last occurrence (go forward and check if next would exceed month)
+        if week_num == 6:
+            candidate = first_occurrence + 4 * 7  # 5th occurrence
+            if candidate <= max_day:
+                return candidate
+            else:
+                return first_occurrence + 3 * 7  # Fall back to 4th
+        
+        # Calculate the week_num occurrence
+        target_day = first_occurrence + (week_num - 1) * 7
+        
+        # Ensure it's within the month
+        if target_day > max_day:
+            target_day = max_day - ((max_day - target_day) % 7)
+        
+        return target_day
+    
+    if month == dst_start[0]:
+        switch_day = find_dst_switch_day(year, month, dst_start[1], dst_start[2])
+        if mday < switch_day:
+            return False
+        if mday > switch_day:
+            return True
+        # On switch day, check hour
+        return hour >= dst_start[3]
+    
+    if month == dst_end[0]:
+        switch_day = find_dst_switch_day(year, month, dst_end[1], dst_end[2])
+        if mday < switch_day:
+            return True
+        if mday > switch_day:
+            return False
+        # On switch day, check hour
+        return hour < dst_end[3]
+    
+    return True
 
 
-def rtc_to_timecode(tz_offset_hours=config.get('TZ_Offset', -5)):
+def rtc_to_timecode(tz_offset_hours=None):
     global disp
     """Produce a :class:`pico_timecode.timecode` from the current RTC.
 
     ``tz_offset_hours`` is added to the UTC clock before the conversion to
     approximate a local time zone; the argument can be negative.  Frames
     are initialised to zero, so the first call to the engine will start at
-    :samp:`hh:mm:ss:00`.
+    :samp:`hh:mm:ss:00`. Automatically applies daylight savings if configured.
     """
-    t = utime.localtime(utime.time() + tz_offset_hours * 3600)
+    if tz_offset_hours is None:
+        tz_offset_hours = config.get('TZ_Offset', -5)
+    
+    # Apply daylight savings adjustment if applicable
+    utc_timestamp = utime.time()
+    local_timestamp = utc_timestamp + tz_offset_hours * 3600
+    
+    if is_dst(local_timestamp):
+        dst_offset = config.get('DST_Offset', 1)  # Additional offset during DST (usually +1 hour)
+        local_timestamp += dst_offset * 3600
+    
+    t = utime.localtime(local_timestamp)
   
     hh = t[3]
     mm = t[4]
@@ -44,25 +148,46 @@ def rtc_to_timecode(tz_offset_hours=config.get('TZ_Offset', -5)):
     pt.eng.tc.from_ascii(f'{hh:02d}:{mm:02d}:{ss:02d}:00', True)
     print(f'{hh:02d}:{mm:02d}:{ss:02d}')
 
-def connect_wifi(ssid, password, timeout=15):
+def connect_wifi(ssid, password, timeout=15, retry_delay=10):
     """Activate station interface and connect to the given network.
 
-    Blocks until an IP address is obtained or ``timeout`` seconds have
-    elapsed.  Returns the ``WLAN`` object.
+    Keeps retrying until a connection is established. Each attempt waits up
+    to ``timeout`` seconds, then pauses for ``retry_delay`` seconds before
+    retrying.
     """
     print("WiFi connect called")
-    print(ssid, password)
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
-    if not wlan.isconnected():
+    attempt = 1
+
+    while True:
+        if wlan.isconnected():
+            print("Wi‑Fi configured –", wlan.ifconfig())
+            return wlan
+
+        print(f"Wi‑Fi connection attempt {attempt}")
+        print(f"ssid = {ssid}, password = {password}")
         wlan.connect(ssid, password)
         start = utime.ticks_ms()
         while not wlan.isconnected():
             if utime.ticks_diff(utime.ticks_ms(), start) > timeout * 1000:
-                raise RuntimeError("Wi‑Fi connection timed out")
+                print(f"Wi‑Fi connection attempt {attempt} timed out after {timeout}s")
+                break
             utime.sleep(1)
-    print("Wi‑Fi configured –", wlan.ifconfig())
-    return wlan
+            print('Waiting to connect')
+
+        if wlan.isconnected():
+            print("Wi‑Fi configured –", wlan.ifconfig())
+            return wlan
+
+        try:
+            wlan.disconnect()
+        except Exception:
+            pass
+
+        print(f"Retrying Wi‑Fi in {retry_delay} seconds...")
+        utime.sleep(retry_delay)
+        attempt += 1
 
 def sync_ntp(host=config.get('NTP', "time.nist.gov")):
     """Fetch time from an NTP server and update the internal RTC.

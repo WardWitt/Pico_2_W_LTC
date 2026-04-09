@@ -2,6 +2,8 @@
     "ssid": "your WiFi ssid",
     "pass": "your WiFi password",
     "NTP": "time.nist.gov",
-    "TZ_Offset": -5
-
+    "TZ_Offset": -5,
+    "DST_Start": [3, 2, 6, 2],
+    "DST_End": [11, 1, 6, 2],
+    "DST_Offset": 1
 }
