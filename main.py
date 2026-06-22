@@ -308,7 +308,7 @@ def ltc_generate():
     start_state_machines(pt.eng.mode)
 
     while True:
-        utime.sleep(60)
+        utime.sleep(300)
         sync_ntp()
         rtc_to_timecode()
 
